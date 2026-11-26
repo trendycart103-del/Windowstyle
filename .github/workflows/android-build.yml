@@ -1,0 +1,160 @@
+name: FlashForge Android APK Build
+
+on:
+  workflow_dispatch:
+
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/android-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flashforge-android-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Extract and Build FlashForge APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Find FlashForge ZIP
+        id: zip
+        shell: bash
+        run: |
+          mapfile -t ZIP_FILES < <(
+            find . -maxdepth 1 -type f -iname "*.zip" | sort
+          )
+
+          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
+            echo "::error::Repository root must contain exactly one ZIP file."
+            echo "Found: ${#ZIP_FILES[@]}"
+            printf '%s\n' "${ZIP_FILES[@]}"
+            exit 1
+          fi
+
+          echo "Selected ZIP: ${ZIP_FILES[0]}"
+          echo "zip_path=${ZIP_FILES[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract Project ZIP
+        shell: bash
+        run: |
+          mkdir -p extracted
+
+          unzip -q "${{ steps.zip.outputs.zip_path }}" -d extracted
+
+          echo "ZIP extraction completed."
+
+      - name: Locate Android Project
+        id: project
+        shell: bash
+        run: |
+          mapfile -t SETTINGS_FILES < <(
+            find extracted -type f -name "settings.gradle.kts"
+          )
+
+          if [ "${#SETTINGS_FILES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one settings.gradle.kts file."
+            printf '%s\n' "${SETTINGS_FILES[@]}"
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "::error::Android app/build.gradle.kts not found."
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/build.gradle.kts" ]; then
+            echo "::error::Root build.gradle.kts not found."
+            exit 1
+          fi
+
+          echo "Project directory: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set Up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set Up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Packages
+        shell: bash
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+      - name: Set Up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+          cache-read-only: false
+
+      - name: Verify Build Environment
+        shell: bash
+        run: |
+          java -version
+          gradle --version
+          sdkmanager --list_installed
+
+      - name: Run Unit Tests
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          gradle --no-daemon --stacktrace testDebugUnitTest
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          gradle --no-daemon --stacktrace clean assembleDebug
+
+      - name: Verify APK
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK file was not generated."
+            find app/build/outputs -type f || true
+            exit 1
+          fi
+
+          echo "APK successfully generated."
+          ls -lh "$APK"
+
+      - name: Upload FlashForge APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlashForge-v1.61-debug-APK
+          path: ${{ steps.project.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Build Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlashForge-Build-Reports
+          path: |
+            ${{ steps.project.outputs.project_dir }}/app/build/reports/
+            ${{ steps.project.outputs.project_dir }}/app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+          
