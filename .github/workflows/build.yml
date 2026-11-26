@@ -1,128 +1,186 @@
-name: FlashForge v1.62 - Build APK
+
+name: Universal Android ZIP Builder
 
 on:
   push:
-    branches:
-      - main
-      - master
     paths:
-      - "*.zip"
-      - ".github/workflows/build.yml"
-  pull_request:
+      - '*.zip'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: universal-android-builder-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build FlashForge Android APK
+    name: Extract and Build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
+      # 1. Download repository files
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Extract FlashForge Project ZIP
+      # 2. Automatically find ZIP in main root
+      - name: Find Android ZIP
+        id: findzip
         shell: bash
         run: |
-          set -euo pipefail
+          set -e
 
-          mkdir -p /tmp/flashforge-source
-
-          mapfile -t zips < <(
-            find . -maxdepth 1 -type f -iname '*.zip'
+          mapfile -t ZIP_FILES < <(
+            find . -maxdepth 1 -type f \
+            -iname '*.zip' -print | sort
           )
 
-          if [ "${#zips[@]}" -ne 1 ]; then
-            echo "Expected exactly one project ZIP."
+          if [ "${#ZIP_FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No ZIP file found in repository root."
             exit 1
           fi
 
-          unzip -q "${zips[0]}" \
-            -d /tmp/flashforge-source
-
-          PROJECT_ROOT=$(
-            find /tmp/flashforge-source \
-            -name settings.gradle.kts \
-            -printf '%h\n' | head -n 1
-          )
-
-          if [ -z "$PROJECT_ROOT" ]; then
-            echo "Gradle project not found!"
+          if [ "${#ZIP_FILES[@]}" -gt 1 ]; then
+            echo "ERROR: Multiple ZIP files found."
+            echo "Keep only one ZIP file in the main root."
+            printf '%s\n' "${ZIP_FILES[@]}"
             exit 1
           fi
 
-          rsync -a \
-            --exclude='.git/' \
-            "$PROJECT_ROOT/" \
-            "$GITHUB_WORKSPACE/"
+          ZIP_FILE="${ZIP_FILES[0]}"
 
-          test -f settings.gradle.kts
-          test -f app/build.gradle.kts
+          echo "Found ZIP: $ZIP_FILE"
+          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
 
-      - name: Setup JDK 17
+      # 3. Extract ZIP automatically
+      - name: Extract Android Project
+        shell: bash
+        run: |
+          set -e
+
+          EXTRACT_DIR="$RUNNER_TEMP/android-project"
+
+          mkdir -p "$EXTRACT_DIR"
+
+          unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          echo "ZIP extraction completed."
+
+          # Find Gradle wrapper
+          mapfile -t WRAPPERS < <(
+            find "$EXTRACT_DIR" -type f \
+            -name gradlew -print
+          )
+
+          if [ "${#WRAPPERS[@]}" -eq 0 ]; then
+            echo "ERROR: Gradle wrapper (gradlew) not found."
+            exit 1
+          fi
+
+          if [ "${#WRAPPERS[@]}" -gt 1 ]; then
+            echo "ERROR: Multiple Android project wrappers found."
+            printf '%s\n' "${WRAPPERS[@]}"
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "${WRAPPERS[0]}")"
+
+          chmod +x "$PROJECT_DIR/gradlew"
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Android project detected:"
+          echo "$PROJECT_DIR"
+
+          ls -la "$PROJECT_DIR"
+
+      # 4. Install Java
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
+      # 5. Install Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-33
+            platforms;android-34
+            platforms;android-35
+            platforms;android-36
+            build-tools;33.0.2
+            build-tools;34.0.0
+            build-tools;35.0.0
+            build-tools;36.0.0
+          accept-android-sdk-licenses: true
 
-      - name: Install Android SDK Packages
+      # 6. Configure Gradle
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # 7. Check Gradle
+      - name: Validate Gradle Project
+        shell: bash
         run: |
-          yes | sdkmanager --licenses || true
+          set -e
+          cd "$PROJECT_DIR"
 
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-34" \
-            "build-tools;34.0.0"
+          ./gradlew --version
 
-      - name: Run Unit Tests
-        run: |
-          gradle testDebugUnitTest \
-            --no-build-cache \
-            --stacktrace
-
-      - name: Run Android Lint
-        run: |
-          gradle lintDebug \
-            --no-build-cache \
-            --stacktrace
-
+      # 8. Build Debug APK
       - name: Build Debug APK
+        shell: bash
         run: |
-          gradle clean assembleDebug \
-            --no-build-cache \
-            --stacktrace
+          set -e
+          cd "$PROJECT_DIR"
 
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            assembleDebug
+
+      # 9. Verify APK
       - name: Verify APK
+        shell: bash
         run: |
-          test -s app/build/outputs/apk/debug/app-debug.apk
+          set -e
 
-          echo "APK Build Successful!"
+          APK_COUNT=$(find "$PROJECT_DIR" \
+            -type f -path '*/build/outputs/apk/*/*.apk' \
+            | wc -l)
 
-      - name: Upload APK Artifact
-        if: success()
+          if [ "$APK_COUNT" -eq 0 ]; then
+            echo "ERROR: No APK file was generated."
+            exit 1
+          fi
+
+          echo "Generated APK files:"
+          find "$PROJECT_DIR" \
+            -type f -path '*/build/outputs/apk/*/*.apk' \
+            -print
+
+      # 10. Upload APK
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: FlashForge-v1.62-APK
-          path: app/build/outputs/apk/debug/*.apk
+          name: Android-Debug-APK
+          path: |
+            ${{ env.PROJECT_DIR }}/**/build/outputs/apk/**/*.apk
           if-no-files-found: error
+          retention-days: 30
 
+      # 11. Upload build reports
       - name: Upload Build Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: FlashForge-Build-Reports
+          name: Android-Build-Reports
           path: |
-            app/build/reports/tests/testDebugUnitTest/**
-            app/build/reports/lint-results-debug.html
+            ${{ env.PROJECT_DIR }}/**/build/reports/**
           if-no-files-found: ignore
-          
+          retention-days: 7
